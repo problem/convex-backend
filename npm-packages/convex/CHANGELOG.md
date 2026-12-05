@@ -13,6 +13,12 @@
   `"metadataOnly"`) for each deployment. `readOnly` is now always present, and
   is true for production under `--cautiously-allow-production-pii`, since `run`
   and the environment variable tools still reject it there.
+- `ctx.auth.signJwt` takes an optional `algorithm`: `"ES256"`, the default, or
+  `"ML-DSA-44"`, a post-quantum signature algorithm
+  ([RFC 9964](https://www.rfc-editor.org/rfc/rfc9964)). A deployment signs
+  ML-DSA-44 only once its backend has enabled it. The key that verifies those
+  tokens is at `/.well-known/jwks.json?alg=ML-DSA-44`, and the default key set
+  is unchanged.
 
 ## 1.51.1
 

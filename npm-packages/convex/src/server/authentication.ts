@@ -244,7 +244,8 @@ export interface Auth {
  */
 export interface MutationAuth extends Auth {
   /**
-   * Sign an ES256 JWT with this deployment's key.
+   * Sign a JWT with this deployment's key. The signature algorithm is ES256
+   * unless you pass `algorithm`.
    *
    * Pass the `claims` and `expiresInSeconds` values that match your use case.
    * The `aud` claim is required: set it to the service that verifies the
@@ -260,7 +261,14 @@ export interface MutationAuth extends Auth {
    * `${process.env.CONVEX_CLOUD_URL}/components/<name>` for a component.
    *
    * Anyone can verify these tokens against the public keys at
-   * `${process.env.CONVEX_CLOUD_URL}/.well-known/jwks.json`.
+   * `${process.env.CONVEX_CLOUD_URL}/.well-known/jwks.json`. That key set
+   * holds the ES256 key only. The key for `algorithm: "ML-DSA-44"` tokens is
+   * at `${process.env.CONVEX_CLOUD_URL}/.well-known/jwks.json?alg=ML-DSA-44`.
+   *
+   * The deployment signs with either algorithm under the same `iss`, so a
+   * verifier should accept only the algorithm it expects: for example
+   * `algorithms: ["ML-DSA-44"]` with `jose`, or the `algorithm` of a
+   * `customJwt` provider.
    *
    * Claims are signed but not encrypted, so anyone holding the token can read
    * them.
@@ -328,4 +336,21 @@ export type SignJwtOptions = {
   claims: SignJwtClaims;
   /** How long the token stays valid, at least 1 second and at most 1 hour. */
   expiresInSeconds: number;
+  /**
+   * The signature algorithm. Defaults to `"ES256"`.
+   *
+   * `"ML-DSA-44"` is a post-quantum algorithm
+   * ([RFC 9964](https://www.rfc-editor.org/rfc/rfc9964)). Its signature is
+   * 2,420 bytes where an ES256 signature is 64, which makes a token about
+   * 3,150 characters longer.
+   *
+   * A deployment signs ML-DSA-44 only once its backend has enabled it. A
+   * backend that knows this option and has not enabled ML-DSA-44 makes
+   * `signJwt` throw. A backend that predates this option ignores it:
+   * `signJwt` returns an ES256 token, and the `?alg=ML-DSA-44` URL returns the
+   * ES256 key set. So read the `alg` of the token's header if you depend on
+   * the algorithm, and have each verifier accept only the algorithm it
+   * expects.
+   */
+  algorithm?: "ES256" | "ML-DSA-44";
 };
