@@ -29,6 +29,7 @@ pub use self::{
     },
     deployment_jwt::{
         deployment_jwt_issuer,
+        DeploymentJwtAlgorithm,
         DeploymentJwtKey,
         DeploymentJwtKeys,
         DeploymentJwtRequest,

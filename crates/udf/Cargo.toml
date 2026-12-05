@@ -56,6 +56,7 @@ value = { workspace = true }
 vector = { workspace = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
 cmd_util = { workspace = true }
 common = { workspace = true, features = ["testing"] }
 database = { workspace = true, features = ["testing"] }

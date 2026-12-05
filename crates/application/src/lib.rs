@@ -1073,6 +1073,12 @@ impl<RT: Runtime> Application<RT> {
         )?)
     }
 
+    /// Served at `/.well-known/jwks.json?alg=...`: the keys that verify tokens
+    /// signed with the algorithm of that name.
+    pub async fn deployment_jwks_for(&self, alg: &str) -> anyhow::Result<serde_json::Value> {
+        self.key_broker.deployment_jwt_keys().jwks_for_name(alg)
+    }
+
     pub fn metrics_log(&self, identity: &Identity) -> anyhow::Result<FunctionMetricsLog<'_, RT>> {
         identity.require_operation(DeploymentOp::ViewMetrics)?;
         Ok(FunctionMetricsLog::new(&self.function_log))

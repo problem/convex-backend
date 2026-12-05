@@ -6,6 +6,14 @@
 //! The deployment publishes the public keys at `/.well-known/jwks.json`.
 //! `customJwt` auth providers as well as third-parties may use it to verify
 //! the signatures of issued JWTs.
+//!
+//! A caller can ask for ML-DSA-44 ([RFC 9964]) instead, where the backend has
+//! enabled it. That key is derived from the same secret under its own label
+//! and published on its own, at `/.well-known/jwks.json?alg=ML-DSA-44`. The
+//! default key set never lists it, because some JWT libraries refuse a whole
+//! key set that holds a key type they don't know.
+//!
+//! [RFC 9964]: https://www.rfc-editor.org/rfc/rfc9964
 
 use std::{
     collections::BTreeMap,
@@ -24,7 +32,9 @@ use aws_lc_rs::{
     signature::{
         EcdsaKeyPair,
         KeyPair,
+        PqdsaKeyPair,
         ECDSA_P256_SHA256_FIXED_SIGNING,
+        ML_DSA_44_SIGNING,
     },
 };
 use biscuit::{
@@ -46,7 +56,10 @@ use biscuit::{
 };
 use common::{
     components::ComponentPath,
-    knobs::DEPLOYMENT_JWT_MAX_LIFETIME,
+    knobs::{
+        DEPLOYMENT_JWT_MAX_LIFETIME,
+        DEPLOYMENT_JWT_ML_DSA,
+    },
 };
 use errors::ErrorMetadata;
 use parking_lot::Mutex;
@@ -74,6 +87,14 @@ const ROOT_LABEL: &[u8] = b"deployment jwt signing root";
 /// counter, both big-endian.
 const KEY_LABEL: &[u8] = b"deployment jwt signing key";
 
+/// Label for one generation's ML-DSA-44 seed, followed by the generation,
+/// big-endian. It parts from [`KEY_LABEL`] before either label ends, so no
+/// generation or attempt counter can make the two inputs equal.
+const ML_DSA_44_SEED_LABEL: &[u8] = b"deployment jwt ml-dsa-44 seed";
+
+/// The JWK key type of an ML-DSA public key (RFC 9964 §3).
+const AKP: &str = "AKP";
+
 /// Claim-name prefixes reserved for the framework, compared ASCII
 /// case-insensitively so no casing of them can be squatted.
 const RESERVED_CLAIM_PREFIXES: &[&str] = &["convex", "cvx"];
@@ -85,6 +106,35 @@ const SIGNING_GENERATION: u32 = 0;
 /// tokens within what clients can send as an auth header.
 const DEPLOYMENT_JWT_MAX_SIZE: usize = 8000;
 
+/// A signature algorithm `ctx.auth.signJwt` can sign with.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeploymentJwtAlgorithm {
+    Es256,
+    /// ML-DSA-44, as RFC 9964 defines it for JOSE.
+    MlDsa44,
+}
+
+impl DeploymentJwtAlgorithm {
+    /// The JOSE `alg` name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DeploymentJwtAlgorithm::Es256 => "ES256",
+            DeploymentJwtAlgorithm::MlDsa44 => "ML-DSA-44",
+        }
+    }
+
+    /// The algorithm with this JOSE `alg` name. Names are compared exactly:
+    /// they are case-sensitive (RFC 7515 §4.1.1).
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            DeploymentJwtAlgorithm::Es256,
+            DeploymentJwtAlgorithm::MlDsa44,
+        ]
+        .into_iter()
+        .find(|algorithm| algorithm.as_str() == name)
+    }
+}
+
 /// What a caller asks to be signed.
 ///
 /// The `claims` and `expirse_in` values come from user code.
@@ -95,11 +145,15 @@ const DEPLOYMENT_JWT_MAX_SIZE: usize = 8000;
 /// them from being passed in. `claims` must also contain `aud`.
 ///
 /// Convex also sets a random `jti` unless `claims` contains one.
+///
+/// `algorithm` comes from user code too. [`DeploymentJwtKeys::mint`] refuses
+/// ML-DSA-44 where the backend has not enabled signing it.
 pub struct DeploymentJwtRequest {
     pub origin: String,
     pub signer: ComponentPath,
     pub claims: JsonMap<String, JsonValue>,
     pub expires_in: Duration,
+    pub algorithm: DeploymentJwtAlgorithm,
 }
 
 /// Every generation of the deployment's signing key, derived on demand from one
@@ -108,6 +162,10 @@ pub struct DeploymentJwtRequest {
 pub struct DeploymentJwtKeys {
     root: Secret,
     cache: Arc<Mutex<BTreeMap<u32, DeploymentJwtKey>>>,
+    ml_dsa_44_cache: Arc<Mutex<BTreeMap<u32, MlDsa44DeploymentJwtKey>>>,
+    /// Whether [`Self::mint`] signs ML-DSA tokens: the
+    /// [`DEPLOYMENT_JWT_ML_DSA`] knob, read when the keys are built.
+    ml_dsa_signing: bool,
 }
 
 impl DeploymentJwtKeys {
@@ -124,7 +182,18 @@ impl DeploymentJwtKeys {
         Self {
             root: Secret::from(root),
             cache: Arc::new(Mutex::new(BTreeMap::new())),
+            ml_dsa_44_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            ml_dsa_signing: *DEPLOYMENT_JWT_ML_DSA,
         }
+    }
+
+    /// Sets whether [`Self::mint`] signs ML-DSA tokens, in place of the
+    /// [`DEPLOYMENT_JWT_ML_DSA`] knob. The knob is read once per process, so
+    /// this is how a test covers both states. Only tests can call it.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_ml_dsa_signing(mut self, enabled: bool) -> Self {
+        self.ml_dsa_signing = enabled;
+        self
     }
 
     pub fn root_key_bytes(&self) -> [u8; 32] {
@@ -142,14 +211,76 @@ impl DeploymentJwtKeys {
         Ok(key)
     }
 
+    /// The ML-DSA-44 key for one generation. It stays inside this module, so
+    /// [`Self::mint`], which reads the knob, is the only way to a signature.
+    fn ml_dsa_44_generation(&self, generation: u32) -> anyhow::Result<MlDsa44DeploymentJwtKey> {
+        let mut cache = self.ml_dsa_44_cache.lock();
+        if let Some(key) = cache.get(&generation) {
+            return Ok(key.clone());
+        }
+        let key = MlDsa44DeploymentJwtKey::derive(&self.root, generation)?;
+        cache.insert(generation, key.clone());
+        Ok(key)
+    }
+
     pub fn mint(&self, request: DeploymentJwtRequest, now: SystemTime) -> anyhow::Result<String> {
-        self.generation(SIGNING_GENERATION)?.mint(request, now)
+        match request.algorithm {
+            DeploymentJwtAlgorithm::Es256 => {
+                self.generation(SIGNING_GENERATION)?.mint(request, now)
+            },
+            DeploymentJwtAlgorithm::MlDsa44 => {
+                // Refused before the request is looked at, so the answer
+                // doesn't depend on the claims.
+                if !self.ml_dsa_signing {
+                    anyhow::bail!(ErrorMetadata::bad_request(
+                        "MlDsaSigningNotEnabled",
+                        "This backend cannot sign ML-DSA tokens yet.",
+                    ));
+                }
+                self.ml_dsa_44_generation(SIGNING_GENERATION)?
+                    .mint(request, now)
+            },
+        }
     }
 
     /// Public keys that verifiers, including the deployment's own `customJwt`
     /// providers, check tokens against.
+    ///
+    /// This is the default key set and it only ever holds the ES256 key. See
+    /// [`Self::jwks_for`] for another algorithm's keys.
     pub fn jwks(&self) -> anyhow::Result<JWKSet<Empty>> {
         Ok((*self.generation(SIGNING_GENERATION)?.jwks).clone())
+    }
+
+    /// The key set that verifies tokens signed with `algorithm`, and nothing
+    /// else: a verifier that reads the ML-DSA-44 set can't be handed an ES256
+    /// token from the same issuer.
+    ///
+    /// The ML-DSA-44 key is listed whether or not this backend signs with it.
+    /// It is a public key, and nobody who doesn't ask for it sees it.
+    pub fn jwks_for(&self, algorithm: DeploymentJwtAlgorithm) -> anyhow::Result<JsonValue> {
+        match algorithm {
+            DeploymentJwtAlgorithm::Es256 => Ok(serde_json::to_value(self.jwks()?)?),
+            DeploymentJwtAlgorithm::MlDsa44 => {
+                Ok(self.ml_dsa_44_generation(SIGNING_GENERATION)?.jwks())
+            },
+        }
+    }
+
+    /// [`Self::jwks_for`] the algorithm with this JOSE `alg` name, which is
+    /// what `/.well-known/jwks.json?alg=...` serves.
+    ///
+    /// A name this backend has no key set for is a bad request, an empty one
+    /// included. Answering it with the default key set would hand a verifier
+    /// that asked for one algorithm the keys of another.
+    pub fn jwks_for_name(&self, alg: &str) -> anyhow::Result<JsonValue> {
+        let Some(algorithm) = DeploymentJwtAlgorithm::from_name(alg) else {
+            anyhow::bail!(ErrorMetadata::bad_request(
+                "UnknownJwksAlgorithm",
+                r#"alg must be "ES256" or "ML-DSA-44""#,
+            ));
+        };
+        self.jwks_for(algorithm)
     }
 }
 
@@ -240,12 +371,44 @@ impl DeploymentJwtKey {
     /// certain component path generated the JWT. That value can't be passed
     /// in from the outside.
     pub fn mint(&self, request: DeploymentJwtRequest, now: SystemTime) -> anyhow::Result<String> {
+        Self::mint_with(
+            request,
+            now,
+            DeploymentJwtAlgorithm::Es256,
+            &self.kid,
+            |signing_input| {
+                let signature = self
+                    .key_pair
+                    .sign(&SystemRandom::new(), signing_input)
+                    .map_err(|_| anyhow::anyhow!("ES256 signing failed"))?;
+                Ok(signature.as_ref().to_vec())
+            },
+        )
+    }
+
+    /// Checks `request`, builds the token's header and claims, and signs them
+    /// with `sign`. Every algorithm's tokens come through here, so they all
+    /// follow the same claim rules and the same size limit.
+    fn mint_with(
+        request: DeploymentJwtRequest,
+        now: SystemTime,
+        algorithm: DeploymentJwtAlgorithm,
+        kid: &str,
+        sign: impl FnOnce(&[u8]) -> anyhow::Result<Vec<u8>>,
+    ) -> anyhow::Result<String> {
         let DeploymentJwtRequest {
             origin,
             signer,
             mut claims,
             expires_in,
+            algorithm: requested,
         } = request;
+        anyhow::ensure!(
+            requested == algorithm,
+            "A {} key can't sign a {} token",
+            algorithm.as_str(),
+            requested.as_str()
+        );
         for reserved in ["iss", "iat", "exp"] {
             if claims.contains_key(reserved) {
                 anyhow::bail!(invalid_request(format!(
@@ -318,19 +481,16 @@ impl DeploymentJwtKey {
         claims.insert("iat".to_string(), issued_at.into());
         claims.insert("exp".to_string(), (issued_at + expires_in.as_secs()).into());
 
-        let header = serde_json::json!({ "alg": "ES256", "typ": TYP, "kid": self.kid });
+        let header = serde_json::json!({ "alg": algorithm.as_str(), "typ": TYP, "kid": kid });
         let signing_input = format!(
             "{}.{}",
             base64::encode_config(serde_json::to_vec(&header)?, base64::URL_SAFE_NO_PAD),
             base64::encode_config(serde_json::to_vec(&claims)?, base64::URL_SAFE_NO_PAD),
         );
-        let signature = self
-            .key_pair
-            .sign(&SystemRandom::new(), signing_input.as_bytes())
-            .map_err(|_| anyhow::anyhow!("ES256 signing failed"))?;
+        let signature = sign(signing_input.as_bytes())?;
         let token = format!(
             "{signing_input}.{}",
-            base64::encode_config(signature.as_ref(), base64::URL_SAFE_NO_PAD)
+            base64::encode_config(signature, base64::URL_SAFE_NO_PAD)
         );
         if token.len() > DEPLOYMENT_JWT_MAX_SIZE {
             anyhow::bail!(invalid_request(format!(
@@ -340,6 +500,77 @@ impl DeploymentJwtKey {
             )));
         }
         Ok(token)
+    }
+}
+
+/// One generation of the deployment's ML-DSA-44 signing key.
+#[derive(Clone)]
+struct MlDsa44DeploymentJwtKey {
+    key_pair: Arc<PqdsaKeyPair>,
+    kid: String,
+    jwk: Arc<JsonValue>,
+}
+
+impl MlDsa44DeploymentJwtKey {
+    fn derive(root: &Secret, generation: u32) -> anyhow::Result<Self> {
+        let mut label = ML_DSA_44_SEED_LABEL.to_vec();
+        label.extend_from_slice(&generation.to_be_bytes());
+        // Every 32-byte string is a valid seed, so there is no attempt counter.
+        let mut seed = [0; 32];
+        derive_bytes(root, &label, &mut seed)?;
+        Self::from_seed(&seed)
+    }
+
+    /// The key whose seed is `seed`: `ξ` in FIPS 204, and the `priv` of an
+    /// RFC 9964 private key.
+    fn from_seed(seed: &[u8; 32]) -> anyhow::Result<Self> {
+        let key_pair = PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, seed)
+            .map_err(|e| anyhow::anyhow!("Invalid ML-DSA-44 seed: {e}"))?;
+        let public_key =
+            base64::encode_config(key_pair.public_key().as_ref(), base64::URL_SAFE_NO_PAD);
+        let alg = DeploymentJwtAlgorithm::MlDsa44.as_str();
+        let kid = akp_jwk_thumbprint(alg, &public_key);
+        // RFC 9964 §3: `alg` and `pub` are required, and a public key has no
+        // `priv`.
+        let jwk = serde_json::json!({
+            "kty": AKP,
+            "alg": alg,
+            "pub": public_key,
+            "kid": kid,
+            "use": "sig",
+        });
+        Ok(Self {
+            key_pair: Arc::new(key_pair),
+            kid,
+            jwk: Arc::new(jwk),
+        })
+    }
+
+    /// The key set that verifies this key's tokens: its public key alone.
+    fn jwks(&self) -> JsonValue {
+        serde_json::json!({ "keys": [*self.jwk] })
+    }
+
+    /// Return a signed JWT based on the given `request`, under the rules of
+    /// [`DeploymentJwtKey::mint`].
+    fn mint(&self, request: DeploymentJwtRequest, now: SystemTime) -> anyhow::Result<String> {
+        DeploymentJwtKey::mint_with(
+            request,
+            now,
+            DeploymentJwtAlgorithm::MlDsa44,
+            &self.kid,
+            |signing_input| {
+                // RFC 9964 §5: the context is the empty string, which is what
+                // `sign` uses.
+                let mut signature = vec![0; self.key_pair.algorithm().signature_len()];
+                let len = self
+                    .key_pair
+                    .sign(signing_input, &mut signature)
+                    .map_err(|_| anyhow::anyhow!("ML-DSA-44 signing failed"))?;
+                signature.truncate(len);
+                Ok(signature)
+            },
+        )
     }
 }
 
@@ -383,6 +614,20 @@ fn jwk_thumbprint(x: &[u8], y: &[u8]) -> String {
     base64::encode_config(hash.as_ref(), base64::URL_SAFE_NO_PAD)
 }
 
+/// RFC 7638 thumbprint of an `AKP` public key. RFC 9964 §6 names the members
+/// it covers.
+fn akp_jwk_thumbprint(alg: &str, public_key: &str) -> String {
+    // Members in lexicographic order with no whitespace, as the RFC requires.
+    // Neither value needs JSON escaping: one is an algorithm name and the
+    // other is base64url.
+    let canonical = format!(r#"{{"alg":"{alg}","kty":"{AKP}","pub":"{public_key}"}}"#);
+    let hash = digest::digest(&digest::SHA256, canonical.as_bytes());
+    base64::encode_config(hash.as_ref(), base64::URL_SAFE_NO_PAD)
+}
+
 fn invalid_request(msg: impl Into<std::borrow::Cow<'static, str>>) -> ErrorMetadata {
     ErrorMetadata::bad_request("InvalidJwtRequest", msg)
 }
+
+#[cfg(test)]
+mod ml_dsa_tests;

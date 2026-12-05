@@ -20,6 +20,7 @@ use common::{
 use database::Transaction;
 use errors::ErrorMetadata;
 use keybroker::{
+    DeploymentJwtAlgorithm,
     DeploymentJwtKeys,
     DeploymentJwtRequest,
 };
@@ -40,6 +41,9 @@ struct SignArgs {
     #[serde(default)]
     claims: JsonMap<String, JsonValue>,
     expires_in_seconds: f64,
+    /// The JOSE `alg` name to sign with. Absent means ES256.
+    #[serde(default)]
+    algorithm: Option<String>,
 }
 
 /// The origin issuers are built from: `CONVEX_CLOUD_URL` as functions and
@@ -70,6 +74,7 @@ pub fn mint(
     let SignArgs {
         claims,
         expires_in_seconds,
+        algorithm,
     } = serde_json::from_value(args).map_err(|e| invalid_args("auth.signJwt", e))?;
     if !expires_in_seconds.is_finite() || expires_in_seconds < 1.0 {
         anyhow::bail!(invalid_args(
@@ -77,12 +82,23 @@ pub fn mint(
             "expiresInSeconds must be a number of seconds, at least 1"
         ));
     }
+    let algorithm = match algorithm.as_deref() {
+        None => DeploymentJwtAlgorithm::Es256,
+        // An exact match: "ml-dsa-44" is not an algorithm.
+        Some(name) => DeploymentJwtAlgorithm::from_name(name).ok_or_else(|| {
+            invalid_args(
+                "auth.signJwt",
+                r#"algorithm must be "ES256" or "ML-DSA-44""#,
+            )
+        })?,
+    };
     keys.mint(
         DeploymentJwtRequest {
             origin: origin.to_string(),
             signer,
             claims,
             expires_in: Duration::from_secs(expires_in_seconds as u64),
+            algorithm,
         },
         now,
     )

@@ -12523,6 +12523,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.13.1",
  "bytes",
  "cmd_util",
  "common",

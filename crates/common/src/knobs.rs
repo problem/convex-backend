@@ -2360,6 +2360,28 @@ pub static DEPLOYMENT_JWKS_MAX_AGE: LazyLock<Duration> =
 pub static CUSTOM_JWT_ML_DSA: LazyLock<bool> =
     LazyLock::new(|| env_config("CUSTOM_JWT_ML_DSA", false));
 
+/// Whether `ctx.auth.signJwt` signs an ML-DSA-44 token when asked for one.
+///
+/// Off by default: the request is refused, and ES256 signing is unaffected.
+/// The knob is read where the signing keys are built, which is the backend and
+/// the function runner, so set it on both. Turn it on only after
+/// [`CUSTOM_JWT_ML_DSA`], or the deployment could sign tokens that its own
+/// `customJwt` providers can't be configured to verify.
+///
+/// It gates signing only. The ML-DSA-44 public key is served at
+/// `/.well-known/jwks.json?alg=ML-DSA-44` whether this is on or off.
+///
+/// Turning it off and rolling back: once apps sign ML-DSA-44 tokens, this is
+/// not a kill switch. With it off, every `signJwt` call that asks for
+/// ML-DSA-44 throws, so those apps must go back to ES256 first. A function
+/// runner that predates the `algorithm` option ignores it and signs ES256,
+/// and a backend that old ignores `?alg=` and serves the ES256 key set. Those
+/// are still the deployment's own tokens, and a `customJwt` provider for
+/// ML-DSA-44 refuses them. A verifier that doesn't pin its algorithm accepts
+/// them.
+pub static DEPLOYMENT_JWT_ML_DSA: LazyLock<bool> =
+    LazyLock::new(|| env_config("DEPLOYMENT_JWT_ML_DSA", false));
+
 /// Max number of log lines in a single V8 action
 pub static MAX_LOG_LINES_V8_ACTIONS: LazyLock<usize> =
     LazyLock::new(|| env_config("MAX_LOG_LINES_V8_ACTIONS", 1024).max(1));
